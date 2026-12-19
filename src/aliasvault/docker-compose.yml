@@ -1,0 +1,76 @@
+# AliasVault 0.32.0 TOS 7 Docker application (#963).
+# Bootcheck GREEN (wave139, chroot uid 1000: T1/T1r/T2/T2r/T3).
+# Official upstream all-in-one image (aliasvault/aliasvault on Docker Hub),
+# version-pinned to the 0.32.0 tag for amd64 and arm64 (verified from the
+# Docker Hub API 2026-12-19: amd64 338,044,000 B, arm64 333,733,213 B,
+# index digest sha256:475ff604122b5395a24757d3c15966a1e188d37e522c5213cd75586ce2eb8c96),
+# not latest. The image is bundled unmodified. AliasVault is AGPL-3.0
+# licensed (upstream LICENSE bundled verbatim as upstream-LICENSE.txt).
+# It is a self-hosted password manager + email alias vault: end-to-end
+# encrypted vault sync, alias generation, web client, admin panel, and an
+# inbound SMTP server, all in one container (s6-overlay) with PostgreSQL
+# built in. See research/terramaster-apps-963.md for the full verification.
+# Non-root (1000:1000). The stock image runs as root via s6 /init, which
+# does chown/su and cannot run as uid 1000. This package therefore replaces
+# /init with a wrapper that re-implements init as uid 1000: secret
+# generation, initdb + role/database provisioning, self-signed certs,
+# admin password generation (hashed with the bundled InstallCli), then
+# starts postgres + api + admin + taskrunner + client nginx + reverse
+# nginx directly (no s6). SMTP (25/587) is NOT started: it is hardcoded
+# to privileged ports and uid 1000 cannot bind them; with
+# PRIVATE_EMAIL_DOMAINS empty the vault, registration, login and alias
+# generation do not need SMTP, but inbound mail to private email domains
+# does not work in this package (disclosed in .lang and Remarks).
+# The reverse proxy nginx listens on 80/443 upstream, rewritten here to
+# 18080/18443 (high ports) with temp paths under /tmp; only host 19578
+# is mapped (HTTP). The client nginx listens on 3000 internally.
+# D18 pattern: if /database, /secrets, /certificates or /logs is not
+# writable (review-lab state: TOS appdata created root-owned), the
+# wrapper falls back to a live dir under /tmp/aliasvault-live, importing
+# readable existing data first. Design G (wave139): the DataProtection
+# .pfx path ../../certificates/app is cwd-relative (proven by experiment),
+# so in live mode api/admin run from $AV/app/{api,admin} with their
+# appsettings.json + admin wwwroot copied there, and the .pfx lands in
+# $AV/certificates/app. Bootcheck: hidden_files/scripts-wave139/test_aliasvault_nonroot.sh.
+# CONFIRMED by bootcheck/experiment: (1) /app/client/wwwroot/appsettings.json
+# exists in the image; (2) .pfx location + writability (see above);
+# (3) InstallCli hash-password runs as uid 1000 (admin password generated);
+# (4) /api answers 200 behind the rewritten nginx port 18080.
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: aliasvault/aliasvault:0.32.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    user: "1000:1000"
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/database:/database
+      - /Volume1/DockerAppData/__APP_ID__/logs:/logs
+      - /Volume1/DockerAppData/__APP_ID__/secrets:/secrets
+      - /Volume1/DockerAppData/__APP_ID__/certificates:/certificates
+    ports:
+      - "19578:18080"
+    environment:
+      - PUBLIC_REGISTRATION_ENABLED=true
+      - FORCE_HTTPS_REDIRECT=false
+      - PRIVATE_EMAIL_DOMAINS=
+      - HIDDEN_PRIVATE_EMAIL_DOMAINS=
+      - HOSTNAME=localhost
+      - POSTGRES_HOST=127.0.0.1
+      - POSTGRES_PORT=5432
+      - POSTGRES_USER=aliasvault
+      - POSTGRES_DATABASE=aliasvault
+      - IP_LOGGING_ENABLED=true
+    entrypoint: ["/bin/sh", "-c", "set -e; export PATH=\"/usr/lib/postgresql/16/bin:/usr/local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"; export HOME=/tmp; export DOTNET_CLI_HOME=/tmp; AV=/tmp/av-live; mkdir -p \"$$AV\" /tmp/av-nginx /tmp/av-pgsock; D=/database; S=/secrets; C=/certificates; L=/logs; for pair in \"$$D:database\" \"$$S:secrets\" \"$$C:certificates\" \"$$L:logs\"; do dir=\"$${pair%%:*}\"; name=\"$${pair##*:}\"; if touch \"$$dir/.av-write-test\" 2>/dev/null; then rm -f \"$$dir/.av-write-test\"; else echo \"[wrapper] $$dir not writable, using live dir\"; mkdir -p \"$$AV/$$name\"; if [ -d \"$$dir\" ]; then cp -a \"$$dir/.\" \"$$AV/$$name/\" 2>/dev/null || true; fi; case \"$$name\" in database) D=\"$$AV/database\";; secrets) S=\"$$AV/secrets\";; certificates) C=\"$$AV/certificates\";; logs) L=\"$$AV/logs\";; esac; fi; done; mkdir -p \"$$D/postgres\" \"$$L/postgres\" \"$$C/ssl\" \"$$C/smtp\" \"$$C/app\" \"$$S\"; chmod 600 \"$$S\"/* 2>/dev/null || true; for f in postgres_password data_protection_cert_pass jwt_key; do if [ ! -f \"$$S/$$f\" ]; then openssl rand -base64 32 | tr -d \"\\n\" > \"$$S/$$f\"; chmod 600 \"$$S/$$f\"; fi; done; export PGDATA=\"$$D/postgres\"; if [ ! -d \"$$PGDATA/base\" ]; then echo \"[wrapper] initdb\"; initdb -D \"$$PGDATA\" --username=aliasvault --locale=C.UTF-8 --encoding=UTF8 > \"$$L/postgres/initdb.log\" 2>&1; echo \"listen_addresses = '*'\" >> \"$$PGDATA/postgresql.conf\"; echo \"password_encryption = scram-sha-256\" >> \"$$PGDATA/postgresql.conf\"; echo \"local   all   all                                   trust\" >> \"$$PGDATA/pg_hba.conf\"; echo \"host    all   all           samenet                  scram-sha-256\" >> \"$$PGDATA/pg_hba.conf\"; fi; chmod 700 \"$$PGDATA\" 2>/dev/null || true; if [ ! -f \"$$PGDATA/.aliasvault_provisioned\" ]; then PGPW=\"$$(cat \"$$S/postgres_password\")\"; pg_ctl -D \"$$PGDATA\" -l \"$$L/postgres/postgres.log\" -o \"-k /tmp/av-pgsock\" start >/dev/null 2>&1; for i in $$(seq 1 60); do if pg_isready -q -U aliasvault -d postgres -h 127.0.0.1; then break; fi; sleep 1; done; ESC=$$(printf '%s' \"$$PGPW\" | sed \"s/'/''/g\"); psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"SELECT 1 FROM pg_roles WHERE rolname='aliasvault'\" | grep -q 1 || psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"CREATE USER aliasvault WITH PASSWORD '$$ESC';\"; psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"SELECT 1 FROM pg_roles WHERE rolname='aliasvault'\" | grep -q 1 && psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"ALTER USER aliasvault WITH PASSWORD '$$ESC';\"; psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"SELECT 1 FROM pg_database WHERE datname='aliasvault'\" | grep -q 1 || psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"CREATE DATABASE aliasvault OWNER aliasvault LOCALE 'C.UTF-8';\"; psql -U aliasvault -d postgres -h 127.0.0.1 -v ON_ERROR_STOP=1 -tAc \"GRANT ALL PRIVILEGES ON DATABASE aliasvault TO aliasvault;\"; touch \"$$PGDATA/.aliasvault_provisioned\"; pg_ctl -D \"$$PGDATA\" -w stop >/dev/null 2>&1; sleep 2; fi; if [ ! -f \"$$C/ssl/cert.pem\" ] || [ ! -f \"$$C/ssl/key.pem\" ]; then openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout \"$$C/ssl/key.pem\" -out \"$$C/ssl/cert.pem\" -subj \"/C=US/ST=State/L=City/O=AliasVault/CN=localhost\" >/dev/null 2>&1; chmod 600 \"$$C/ssl/key.pem\"; chmod 644 \"$$C/ssl/cert.pem\"; echo localhost > \"$$C/ssl/.hostname_marker\"; fi; if [ ! -f \"$$S/admin_password_hash\" ] && [ ! -f \"$$S/admin-password.txt\" ]; then PW=$$(tr -dc 'A-Za-z0-9!@#$$%^&*()_+=-' < /dev/urandom | head -c 20); HASH=\"$$(/usr/local/bin/aliasvault-cli.sh hash-password \"$$PW\" 2>/dev/null)\"; if [ -n \"$$HASH\" ]; then printf '%s' \"$$PW\" > \"$$S/admin-password.txt\"; chmod 600 \"$$S/admin-password.txt\"; printf '%s|%s' \"$$HASH\" \"$$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > \"$$S/admin_password_hash\"; chmod 600 \"$$S/admin_password_hash\"; echo \"[wrapper] admin password generated (see admin-password.txt)\"; else echo \"[wrapper] WARNING: admin password hash failed\"; fi; fi; export POSTGRES_PASSWORD=\"$$(cat \"$$S/postgres_password\")\"; export SECRETS_PATH=\"$$S\"; export DATA_PROTECTION_CERT_PASS=\"$$(cat \"$$S/data_protection_cert_pass\")\"; export JWT_KEY=\"$$(cat \"$$S/jwt_key\")\"; export ConnectionStrings__AliasServerDbContext=\"Host=127.0.0.1;Port=5432;Database=aliasvault;Username=aliasvault;Password=$$POSTGRES_PASSWORD;Maximum Pool Size=80;Minimum Pool Size=5\"; mkdir -p /tmp/av-nginx/ssl; cp \"$$C/ssl/cert.pem\" \"$$C/ssl/key.pem\" /tmp/av-nginx/ssl/ 2>/dev/null || true; printf 'ssl_certificate /tmp/av-nginx/ssl/cert.pem;\\nssl_certificate_key /tmp/av-nginx/ssl/key.pem;\\nssl_session_timeout 1d;\\nssl_session_cache shared:MozTLS:10m;\\nssl_session_tickets off;\\nssl_protocols TLSv1.2 TLSv1.3;\\nssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384;\\nssl_prefer_server_ciphers off;\\n' > /tmp/av-nginx/ssl.conf; cp /etc/nginx/nginx-80-443.conf /tmp/av-nginx/nginx.conf; sed -i 's|listen 80;|listen 18080;|; s|listen 443 ssl;|listen 18443 ssl;|; s|include /etc/nginx/ssl.conf;|include /tmp/av-nginx/ssl.conf;|; s|__MAX_UPLOAD_SIZE__|100|g; s|__DEPLOYMENT_MODE__|aio|g; s|__ADMIN_IP_GEO_RULES__|default 0;|g; s|__TRUSTED_PROXIES__|set_real_ip_from 10.0.0.0/8; set_real_ip_from 172.16.0.0/12; set_real_ip_from 192.168.0.0/16;|g' /tmp/av-nginx/nginx.conf; sed -i 's|^http {|http {\\n    client_body_temp_path /tmp/av-nginx/client_body_temp;\\n    proxy_temp_path /tmp/av-nginx/proxy_temp;\\n    fastcgi_temp_path /tmp/av-nginx/fastcgi_temp;\\n    uwsgi_temp_path /tmp/av-nginx/uwsgi_temp;\\n    scgi_temp_path /tmp/av-nginx/scgi_temp;\\n    access_log /tmp/av-nginx/access.log;\\n    error_log /tmp/av-nginx/error.log;|' /tmp/av-nginx/nginx.conf; mkdir -p /tmp/av-nginx/client_body_temp /tmp/av-nginx/proxy_temp /tmp/av-nginx/fastcgi_temp /tmp/av-nginx/uwsgi_temp /tmp/av-nginx/scgi_temp; cp -a /app/client/wwwroot /tmp/av-nginx/wwwroot; cp /app/client/nginx.conf /tmp/av-nginx/client.conf; sed -i 's|/usr/share/nginx/html|/tmp/av-nginx/wwwroot|g' /tmp/av-nginx/client.conf; sed -i 's|^http {|http {\\n    client_body_temp_path /tmp/av-nginx/client_body_temp;\\n    proxy_temp_path /tmp/av-nginx/proxy_temp;\\n    fastcgi_temp_path /tmp/av-nginx/fastcgi_temp;\\n    uwsgi_temp_path /tmp/av-nginx/uwsgi_temp;\\n    scgi_temp_path /tmp/av-nginx/scgi_temp;\\n    access_log /tmp/av-nginx/access.log;\\n    error_log /tmp/av-nginx/error.log;|' /tmp/av-nginx/client.conf; printf '{\\n    \"SupportEmail\": \"\",\\n    \"DeploymentMode\": \"aio\",\\n    \"TermsUrl\": \"\"\\n}\\n' > /tmp/av-nginx/wwwroot/appsettings.json 2>/dev/null || echo \"[wrapper] appsettings.json not writable (using image default)\"; APICWD=/app/api; ADMINCWD=/app/admin; if [ \"$$C\" != /certificates ]; then APICWD=\"$$AV/app/api\"; ADMINCWD=\"$$AV/app/admin\"; mkdir -p \"$$APICWD\" \"$$ADMINCWD\"; cp /app/api/appsettings.json \"$$APICWD/appsettings.json\"; cp /app/admin/appsettings.json \"$$ADMINCWD/appsettings.json\"; cp -a /app/admin/wwwroot \"$$ADMINCWD/wwwroot\" 2>/dev/null || true; fi; echo \"[wrapper] starting postgres\"; postgres -D \"$$PGDATA\" -k /tmp/av-pgsock > \"$$L/postgres/postgres.log\" 2>&1 & echo \"[wrapper] waiting for postgres\"; for i in $$(seq 1 30); do if PGPASSWORD=\"$$POSTGRES_PASSWORD\" psql -h 127.0.0.1 -U aliasvault -d aliasvault -c \"SELECT 1;\" >/dev/null 2>&1; then break; fi; sleep 2; done; cd \"$APICWD\" && ASPNETCORE_URLS=http://0.0.0.0:3001 ASPNETCORE_PATHBASE=/api dotnet /app/api/AliasVault.Api.dll > \"$$L/api.log\" 2>&1 & cd \"$ADMINCWD\" && ASPNETCORE_URLS=http://0.0.0.0:3002 ASPNETCORE_PATHBASE=/admin dotnet /app/admin/AliasVault.Admin.dll > \"$$L/admin.log\" 2>&1 & cd /app/taskrunner && dotnet AliasVault.TaskRunner.dll > \"$$L/taskrunner.log\" 2>&1 & echo \"[wrapper] starting client nginx\"; nginx -c /tmp/av-nginx/client.conf -g \"daemon off; pid /tmp/av-nginx/client.pid; error_log /tmp/av-nginx/client-error.log error;\" > \"$$L/client.log\" 2>&1 & echo \"[wrapper] starting reverse nginx\"; nginx -c /tmp/av-nginx/nginx.conf -g \"daemon off; pid /tmp/av-nginx/nginx.pid; error_log /tmp/av-nginx/nginx-error.log error;\" > \"$$L/nginx.log\" 2>&1 & wait"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:18080/api || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 90s
+
+x-app-meta:
+  web:
+    port: 19578
+    protocol: http
